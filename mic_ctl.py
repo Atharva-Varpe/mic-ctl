@@ -2241,7 +2241,9 @@ class MicCtlTui:
             except curses.error:
                 return
             if key == -1:
-                continue
+                # Blocking curses getch() returns -1 on EOF or a hung-up
+                # terminal; exit instead of busy-redrawing forever.
+                return
             if key == resize_key:
                 continue
             if self.help_overlay:
