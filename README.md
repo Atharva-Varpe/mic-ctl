@@ -114,24 +114,43 @@ an error and exits `1` instead of hanging. The UI shows the config path, raw
 microphone target, default source, `deepfilter_source` presence, attenuation
 limit, raw input percent, output gain dB, last test peak/RMS, and a transient
 message line. It is resize-safe, requires at least a `20x10` terminal for the
-status/last-test/message layout, and shows a small-terminal message otherwise.
+status/hint/last-test/message layout, and shows a small-terminal message
+otherwise. The selected control row has a contextual hint explaining what
+`Left`/`Right` do and whether the change is staged (`Enter`) or live. On
+narrow terminals the hint switches to a short form (for example
+`← less · → more`); the full text remains available in the help overlay.
 
 Controls:
 
 - `Up`/`Down` or `Tab`: select a control row (wraps)
 - `Left`/`Right`: adjust selected row
   - Suppression: `-5`/`+5 dB` clamped to `0..100`, staged as pending (e.g.
-    `40 dB (pending 35)`) without restarting audio
-  - Output gain: `-1`/`+1 dB` clamped to `-24..+10`, applied live and unmuted
-  - Raw input: `-5`/`+5 %` clamped to `0..100`, applied live and unmuted
-  - Default source: toggle `filtered`/`raw` and apply live
+    `40 dB (pending 35)`) without restarting audio. `←` reduces suppression
+    (more room noise, fuller voice); `→` increases it (cleaner, quieter). The
+    message states which effect the staged value gives.
+  - Output gain: `-1`/`+1 dB` clamped to `-24..+10`, applied live and unmuted.
+    `←` is quieter for others, `→` is louder; messages state the direction.
+  - Raw input: `-5`/`+5 %` clamped to `0..100`, applied live and unmuted.
+    `←` is quieter, `→` is louder; messages state the direction and warn above
+    `65%` about clipping.
+  - Default source: toggle `filtered` (denoised) / `raw` (unfiltered) and
+    apply live
 - `Enter`: apply staged suppression via the existing `suppress` path (restarts
   PipeWire, briefly interrupting audio) or toggle the default source
 - `t`: record 3 seconds from filtered `deepfilter_source` and play it back
 - `T`: record 3 seconds from the raw microphone and play it back
 - `r`: refresh status
-- `?`: toggle the help overlay (while open, only resize, `?`, and `q` are handled)
+- `?`: toggle the help overlay. While open, `Up`/`Down` and
+  `PgUp`/`PgDn` scroll when needed; other controls are ignored except
+  resize, `?`, and `q`.
 - `q`: quit
+
+The contextual hint line updates when you select a row. After applying or
+adjusting, the message line reports the value and direction/effect
+(`louder`/`quieter`, or `more`/`less suppression`). Output-gain boundary
+messages account for PipeWire's two-decimal volume readback (for example
+`+10 dB` can read back as `+10.04 dB`), so repeated outward presses report
+`max`/`min` instead of a misleading direction.
 
 Test recording uses a 1-second lead-in, shows a recording state/countdown in
 the UI, captures/redirects child output so curses is not corrupted, and reports

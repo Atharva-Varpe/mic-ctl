@@ -1600,6 +1600,7 @@ class MicCtlTui:
         self.pending_attenuation = None
         self.last_test = None
         self.help_overlay = False
+        self.help_offset = 0
         self.message = "Loading..."
         self.state = {}
         self.refresh()
@@ -1717,6 +1718,26 @@ class MicCtlTui:
             f"RMS {fmt_dbfs(rms_db)} dBFS"
         )
 
+    def _hint_line(self, width=None):
+        full = (
+            " Hint: ← less suppression (more room noise) · "
+            "→ more (quieter); Enter applies",
+            " Hint: ← quieter for others (-1 dB) · "
+            "→ louder (+1 dB), applied live",
+            " Hint: ← quieter raw mic (-5%) · "
+            "→ louder (+5%) live; >65% may clip",
+            " Hint: ←/→ or Enter toggles default mic: "
+            "filtered (clean) ↔ raw",
+        )
+        narrow = (
+            " ← less · → more",
+            " ← quiet · → loud",
+            " ← quiet · → loud",
+            " ←/→ filtered/raw",
+        )
+        hints = full if width is None or width >= 78 else narrow
+        return hints[self.selected % len(hints)]
+
     def _refresh_window(self):
         try:
             self.window.refresh()
@@ -1741,13 +1762,26 @@ class MicCtlTui:
             (" q                  Quit", 0),
             ("", 0),
             (
-                " Suppression Left/Right stages a pending value; "
-                "Enter restarts PipeWire.",
+                " Suppression: ← less cut (more noise); "
+                "→ more (cleaner, quieter).",
                 0,
             ),
             (
-                " Output gain and raw input apply live. "
-                "Default source toggles immediately.",
+                " Suppression stages; Enter applies "
+                "(restarts PipeWire).",
+                0,
+            ),
+            (
+                " Output gain: ← quieter, → louder, applied live.",
+                0,
+            ),
+            (
+                " Raw input: ← quieter, → louder, live; "
+                ">65% may clip.",
+                0,
+            ),
+            (
+                " Default source: filtered (denoised) ↔ raw.",
                 0,
             ),
             (
@@ -1756,10 +1790,29 @@ class MicCtlTui:
                 0,
             ),
         ]
-        for idx, (line, attr) in enumerate(lines):
+        total = len(lines)
+        if total > height:
+            max_body = max(1, height - 1)
+            max_offset = max(0, total - max_body)
+            self.help_offset = max(
+                0, min(self.help_offset, max_offset)
+            )
+            body = lines[self.help_offset:self.help_offset + max_body]
+            footer = (
+                f" {self.help_offset + 1}-"
+                f"{self.help_offset + len(body)}/{total}  "
+                "[↑↓/PgUp/PgDn] scroll  [?] close  [q] quit"
+            )
+        else:
+            self.help_offset = 0
+            body = lines
+            footer = None
+        for idx, (line, attr) in enumerate(body):
             if idx >= height:
                 break
             tui_addstr(self.window, idx, 0, line, attr)
+        if footer is not None and height > 0:
+            tui_addstr(self.window, height - 1, 0, footer)
 
     def draw(self):
         try:
@@ -1793,6 +1846,7 @@ class MicCtlTui:
         rows = self._rows()
         last_line = self._last_test_line()
         message_line = f" Message: {self.message}"
+        hint_line = self._hint_line(width)
         help_line = (
             " [↑↓] select [←→] adjust [Enter] apply [t/T] test "
             "[r] refresh [?] help [q] quit"
@@ -1817,8 +1871,9 @@ class MicCtlTui:
             y += 1
             tui_addstr(self.window, y, 0, config_line)
             y += 1
-            tui_addstr(self.window, y, 0, summary_line)
-            y += 1
+            if height >= 16:
+                tui_addstr(self.window, y, 0, summary_line)
+                y += 1
             tui_addstr(self.window, y, 0, rule)
             y += 1
             for idx, row in enumerate(rows):
@@ -1826,6 +1881,8 @@ class MicCtlTui:
                 tui_addstr(self.window, y, 0, row, attr)
                 y += 1
             tui_addstr(self.window, y, 0, rule)
+            y += 1
+            tui_addstr(self.window, y, 0, hint_line)
             y += 1
             tui_addstr(self.window, y, 0, last_line)
             y += 1
@@ -1845,14 +1902,23 @@ class MicCtlTui:
             if y < height - 1:
                 tui_addstr(self.window, y, 0, status_line)
                 y += 1
-            if y < height - 1:
+            if height >= 11 and y < height - 1:
                 tui_addstr(self.window, y, 0, raw_line)
                 y += 1
+            if height >= 12 and y < height - 1:
+                tui_addstr(self.window, y, 0, config_line)
+                y += 1
+            if height >= 13 and y < height - 1:
+                tui_addstr(self.window, y, 0, summary_line)
+                y += 1
             for idx, row in enumerate(rows):
-                if y >= height - 1:
+                if y >= height - 4:
                     break
                 attr = curses.A_REVERSE if idx == self.selected else 0
                 tui_addstr(self.window, y, 0, row, attr)
+                y += 1
+            if y < height - 1:
+                tui_addstr(self.window, y, 0, hint_line)
                 y += 1
             if y < height - 1:
                 tui_addstr(self.window, y, 0, last_line)
@@ -1864,6 +1930,7 @@ class MicCtlTui:
         self._refresh_window()
 
     def _apply_attenuation(self):
+        previous = self.state.get("attenuation")
         value = self.pending_attenuation
         if value is None:
             value = self.state.get("attenuation")
@@ -1879,8 +1946,17 @@ class MicCtlTui:
         )
         if ok:
             self.pending_attenuation = None
+            effect = ""
+            if previous is not None:
+                if value > previous:
+                    effect = " (more suppression)"
+                elif value < previous:
+                    effect = " (less suppression)"
             self.refresh(
-                message=f"Attenuation applied: {fmt_ui_number(value)} dB"
+                message=(
+                    f"Attenuation applied: {fmt_ui_number(value)} dB"
+                    f"{effect}"
+                )
             )
         else:
             self.message = sanitize_text(f"Error: {detail}")
@@ -1890,10 +1966,15 @@ class MicCtlTui:
             self.message = "deepfilter_source is not present"
             return
         current = self.state.get("filter_gain_db")
-        if current is None or not math.isfinite(current):
+        if current is None or math.isnan(current):
             base = 0.0
+            base_known = False
+        elif math.isinf(current):
+            base = current
+            base_known = True
         else:
             base = current
+            base_known = True
         new_value = max(-24.0, min(10.0, base + delta))
         self.message = f"Setting output gain to {fmt_ui_db(new_value)}..."
         self.draw()
@@ -1901,7 +1982,62 @@ class MicCtlTui:
             lambda: apply_gain(new_value)
         )
         if ok:
-            message = f"Output gain set to {fmt_ui_db(new_value)}"
+            if base_known and base == float("-inf"):
+                message = (
+                    f"Output gain set to {fmt_ui_db(new_value)} "
+                    "(from zero volume, live)"
+                )
+            elif base_known:
+                step = new_value - base
+                eps = 0.05 if delta > 0 else 0.15
+                at_max = (
+                    delta > 0
+                    and new_value >= 10.0 - 1e-9
+                    and abs(step) <= eps
+                )
+                at_min = (
+                    delta < 0
+                    and new_value <= -24.0 + 1e-9
+                    and abs(step) <= eps
+                )
+                if at_max:
+                    message = (
+                        f"Output gain already at {fmt_ui_db(10.0)} "
+                        "(max, live)"
+                    )
+                elif at_min:
+                    message = (
+                        f"Output gain already at {fmt_ui_db(-24.0)} "
+                        "(min, live)"
+                    )
+                elif (
+                    delta > 0
+                    and new_value >= 10.0 - 1e-9
+                    and step < 0
+                ):
+                    message = (
+                        f"Output gain set to {fmt_ui_db(10.0)} "
+                        "(quieter; clamped to max, live)"
+                    )
+                elif (
+                    delta < 0
+                    and new_value <= -24.0 + 1e-9
+                    and step > 0
+                ):
+                    message = (
+                        f"Output gain set to {fmt_ui_db(-24.0)} "
+                        "(louder; clamped to min, live)"
+                    )
+                else:
+                    direction = "louder" if step > 0 else "quieter"
+                    message = (
+                        f"Output gain set to {fmt_ui_db(new_value)} "
+                        f"({direction}, live)"
+                    )
+            else:
+                message = (
+                    f"Output gain set to {fmt_ui_db(new_value)} (live)"
+                )
             warnings = extract_warning_lines(detail)
             if warnings:
                 message = f"{message} {' '.join(warnings)}"
@@ -1923,7 +2059,18 @@ class MicCtlTui:
             lambda: apply_input(new_value)
         )
         if ok:
-            message = f"Raw input set to {fmt_ui_number(new_value)}%"
+            if abs(new_value - current) < 1e-6:
+                direction = "max" if delta > 0 else "min"
+                message = (
+                    f"Raw input already at {fmt_ui_number(new_value)}% "
+                    f"({direction}, live)"
+                )
+            else:
+                direction = "louder" if new_value > current else "quieter"
+                message = (
+                    f"Raw input set to {fmt_ui_number(new_value)}% "
+                    f"({direction}, live)"
+                )
             warnings = extract_warning_lines(detail)
             if warnings:
                 message = f"{message} {' '.join(warnings)}"
@@ -1943,7 +2090,10 @@ class MicCtlTui:
             lambda: apply_source(target)
         )
         if ok:
-            self.refresh(message=f"Default source set to {target}")
+            effect = "denoised" if target == "filtered" else "unfiltered"
+            self.refresh(
+                message=f"Default source set to {target} ({effect})"
+            )
         else:
             self.message = sanitize_text(f"Error: {detail}")
 
@@ -1969,9 +2119,13 @@ class MicCtlTui:
                 )
             else:
                 self.pending_attenuation = new_value
-                self.message = (
-                    f"Staged attenuation {fmt_ui_number(new_value)} dB "
-                    "(pending); press Enter to apply (restarts PipeWire)"
+                if new_value > attenuation:
+                    effect = "more suppression: cleaner/quieter"
+                else:
+                    effect = "less suppression: more room noise"
+                self.message = sanitize_text(
+                    f"Staged {fmt_ui_number(new_value)} dB ({effect}); "
+                    "Enter applies"
                 )
         elif self.selected == 1:
             self._adjust_gain(delta)
@@ -1986,9 +2140,15 @@ class MicCtlTui:
         elif self.selected == 3:
             self._toggle_source()
         elif self.selected == 1:
-            self.message = "Output gain is applied live with Left/Right"
+            self.message = (
+                "Output gain is applied live with Left/Right "
+                "(← quieter, → louder)"
+            )
         elif self.selected == 2:
-            self.message = "Raw input is applied live with Left/Right"
+            self.message = (
+                "Raw input is applied live with Left/Right "
+                "(← quieter, → louder)"
+            )
 
     def run_test(self, raw):
         label = "raw" if raw else "filtered"
@@ -2089,11 +2249,31 @@ class MicCtlTui:
                     self.help_overlay = False
                 elif key == ord("q"):
                     return
+                elif key == curses.KEY_UP:
+                    self.help_offset = max(0, self.help_offset - 1)
+                elif key == curses.KEY_DOWN:
+                    self.help_offset += 1
+                elif key in (
+                    getattr(curses, "KEY_PPAGE", -1),
+                    getattr(curses, "KEY_NPAGE", -1),
+                ):
+                    try:
+                        help_height, _help_width = (
+                            self.window.getmaxyx()
+                        )
+                    except curses.error:
+                        help_height = 10
+                    step = max(1, help_height - 2)
+                    if key == getattr(curses, "KEY_PPAGE", -1):
+                        self.help_offset = max(0, self.help_offset - step)
+                    else:
+                        self.help_offset += step
                 continue
             if key == ord("q"):
                 return
             if key == ord("?"):
                 self.help_overlay = True
+                self.help_offset = 0
                 continue
             if key == ord("r"):
                 self.refresh(message="Refreshed")
