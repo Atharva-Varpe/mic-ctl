@@ -45,6 +45,9 @@ The script can also be run directly:
 MIC_CTL_PLUGIN=/path/to/libdeep_filter_ladspa.so python3 mic_ctl.py --help
 ```
 
+Run `mic-ctl tui` (or bare `mic-ctl` with no subcommand) to launch the
+interactive terminal UI.
+
 ## Configuration
 
 `mic-ctl` owns the user config file:
@@ -84,6 +87,7 @@ activation scripts.
 ## Commands
 
 ```text
+mic-ctl tui
 mic-ctl status
 mic-ctl suppress <0-100>
 mic-ctl gain <-24..+10>
@@ -93,6 +97,46 @@ mic-ctl test [seconds] [--raw] [--no-play] [--file PATH] [--lead-in SECONDS]
 mic-ctl init [--quiet]
 mic-ctl reset
 ```
+
+Bare `mic-ctl` (no subcommand) also launches the TUI.
+
+### `tui`
+
+Launch the interactive curses terminal UI:
+
+```sh
+mic-ctl tui
+mic-ctl
+```
+
+Both stdin and stdout must be TTYs; when either is redirected, `mic-ctl` prints
+an error and exits `1` instead of hanging. The UI shows the config path, raw
+microphone target, default source, `deepfilter_source` presence, attenuation
+limit, raw input percent, output gain dB, last test peak/RMS, and a transient
+message line. It is resize-safe, requires at least a `20x10` terminal for the
+status/last-test/message layout, and shows a small-terminal message otherwise.
+
+Controls:
+
+- `Up`/`Down` or `Tab`: select a control row (wraps)
+- `Left`/`Right`: adjust selected row
+  - Suppression: `-5`/`+5 dB` clamped to `0..100`, staged as pending (e.g.
+    `40 dB (pending 35)`) without restarting audio
+  - Output gain: `-1`/`+1 dB` clamped to `-24..+10`, applied live and unmuted
+  - Raw input: `-5`/`+5 %` clamped to `0..100`, applied live and unmuted
+  - Default source: toggle `filtered`/`raw` and apply live
+- `Enter`: apply staged suppression via the existing `suppress` path (restarts
+  PipeWire, briefly interrupting audio) or toggle the default source
+- `t`: record 3 seconds from filtered `deepfilter_source` and play it back
+- `T`: record 3 seconds from the raw microphone and play it back
+- `r`: refresh status
+- `?`: toggle the help overlay (while open, only resize, `?`, and `q` are handled)
+- `q`: quit
+
+Test recording uses a 1-second lead-in, shows a recording state/countdown in
+the UI, captures/redirects child output so curses is not corrupted, and reports
+peak/RMS dBFS with clipping/quiet warnings. Test keys work regardless of the
+selected row.
 
 ### `status`
 

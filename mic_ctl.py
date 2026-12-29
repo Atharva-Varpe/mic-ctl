@@ -2,6 +2,9 @@
 """CLI-only microphone tuner for PipeWire + DeepFilterNet."""
 
 import argparse
+import contextlib
+import curses
+import io
 import json
 import math
 import os
@@ -715,17 +718,29 @@ def cmd_status():
     dump = get_pw_dump()
     nodes = nodes_by_name(dump)
     default_source = default_source_name(dump, nodes) or "(unknown)"
-    target = resolve_live_target(dump, doc)
+    target_error = None
+    try:
+        target = resolve_live_target(dump, doc)
+    except MicCtlError as exc:
+        target = None
+        target_error = str(exc)
 
     if target is None:
-        raw_text = "unavailable (no raw Audio/Source node found)"
+        if target_error is not None:
+            raw_text = f"unavailable ({sanitize_text(target_error)})"
+        else:
+            raw_text = "unavailable (no raw Audio/Source node found)"
     else:
-        raw_node_id, _raw_props = validate_raw_target_node(dump, target)
         try:
-            raw_volume, raw_muted = wpctl_get_volume(raw_node_id)
-            raw_text = format_gain_state(raw_volume, raw_muted)
+            raw_node_id, _raw_props = validate_raw_target_node(dump, target)
         except MicCtlError as exc:
             raw_text = f"unavailable ({sanitize_text(exc)})"
+        else:
+            try:
+                raw_volume, raw_muted = wpctl_get_volume(raw_node_id)
+                raw_text = format_gain_state(raw_volume, raw_muted)
+            except MicCtlError as exc:
+                raw_text = f"unavailable ({sanitize_text(exc)})"
 
     filter_id = nodes.get(FILTER_NODE)
     if filter_id is None:
@@ -1134,9 +1149,43 @@ def install_file_atomic(source_path, target_path):
                 pass
 
 
-def cmd_test(seconds, raw, no_play, file_path, lead_in):
+def test_warnings(peak_db, rms_db, raw):
+    warnings = []
+    if peak_db >= -1.0:
+        warnings.append(
+            "Warning: peak is at or above -1 dBFS (clipping risk)."
+        )
+    if rms_db < -35.0:
+        if raw:
+            warnings.append(
+                "Warning: recording is quiet (RMS below -35 dBFS); "
+                "try 'mic-ctl input <N>' to raise raw input level "
+                "(keep <= 65)."
+            )
+        else:
+            warnings.append(
+                "Warning: recording is quiet (RMS below -35 dBFS); "
+                "try 'mic-ctl gain +6'."
+            )
+    return warnings
+
+
+def run_test_clip(
+    seconds,
+    raw,
+    no_play,
+    file_path,
+    lead_in,
+    progress=None,
+    countdown=None,
+    quiet_subprocess=False,
+    on_analysis=None,
+):
     seconds = validate_seconds(seconds)
     lead_in = validate_lead_in(lead_in)
+    emit = progress if progress is not None else (
+        lambda message: print(message, flush=True)
+    )
 
     path = config_path()
     dump = get_pw_dump()
@@ -1183,13 +1232,21 @@ def cmd_test(seconds, raw, no_play, file_path, lead_in):
     process = None
     stderr_log = None
     try:
-        print(
+        emit(
             f"Recording {seconds:g} seconds from {sanitize_text(source)} "
-            "— speak now",
-            flush=True,
+            "— speak now"
         )
         if lead_in > 0.0:
-            time.sleep(lead_in)
+            if countdown is None:
+                time.sleep(lead_in)
+            else:
+                lead_deadline = time.monotonic() + lead_in
+                while True:
+                    remaining = lead_deadline - time.monotonic()
+                    if remaining <= 0.0:
+                        break
+                    countdown("lead-in", remaining)
+                    time.sleep(min(0.1, remaining))
 
         command = [
             "pw-record",
@@ -1203,9 +1260,13 @@ def cmd_test(seconds, raw, no_play, file_path, lead_in):
             "s16",
             recording_path,
         ]
+        popen_kwargs = {"stderr": None}
         try:
             stderr_log = open(stderr_log_path, "wb")
-            process = subprocess.Popen(command, stderr=stderr_log)
+            popen_kwargs["stderr"] = stderr_log
+            if quiet_subprocess:
+                popen_kwargs["stdout"] = subprocess.DEVNULL
+            process = subprocess.Popen(command, **popen_kwargs)
         except OSError as exc:
             raise MicCtlError(
                 f"failed to start pw-record: {sanitize_text(exc)}"
@@ -1218,6 +1279,8 @@ def cmd_test(seconds, raw, no_play, file_path, lead_in):
                 break
             if process.poll() is not None:
                 break
+            if countdown is not None:
+                countdown("recording", remaining)
             time.sleep(min(0.1, remaining))
 
         # pw-record (PipeWire 1.6.6) exits 1 after finalizing the WAV on
@@ -1253,35 +1316,22 @@ def cmd_test(seconds, raw, no_play, file_path, lead_in):
         peak_db, rms_db = analyze_wav(recording_path)
         if keep_file:
             install_file_atomic(recording_path, target_path)
+        if on_analysis is not None:
+            on_analysis(peak_db, rms_db)
 
-        print(
-            f"Peak: {fmt_dbfs(peak_db)} dBFS, RMS: {fmt_dbfs(rms_db)} dBFS"
-        )
-        if peak_db >= -1.0:
-            print(
-                "Warning: peak is at or above -1 dBFS (clipping risk).",
-                file=sys.stderr,
-            )
-        if rms_db < -35.0:
-            if raw:
-                print(
-                    "Warning: recording is quiet (RMS below -35 dBFS); "
-                    "try 'mic-ctl input <N>' to raise raw input level "
-                    "(keep <= 65).",
-                    file=sys.stderr,
-                )
-            else:
-                print(
-                    "Warning: recording is quiet (RMS below -35 dBFS); "
-                    "try 'mic-ctl gain +6'.",
-                    file=sys.stderr,
-                )
         if not no_play:
+            if progress is not None:
+                progress("Playing back recording...")
             play_timeout = min(seconds + 30.0, 120.0)
             playback_path = target_path if keep_file else recording_path
+            run_kwargs = {"timeout": play_timeout}
+            if quiet_subprocess:
+                run_kwargs["stdout"] = subprocess.DEVNULL
+                run_kwargs["stderr"] = subprocess.PIPE
+                run_kwargs["text"] = True
             try:
                 playback = subprocess.run(
-                    ["pw-play", playback_path], timeout=play_timeout
+                    ["pw-play", playback_path], **run_kwargs
                 )
             except subprocess.TimeoutExpired as exc:
                 raise MicCtlError(
@@ -1292,10 +1342,16 @@ def cmd_test(seconds, raw, no_play, file_path, lead_in):
                     f"failed to start pw-play: {sanitize_text(exc)}"
                 ) from exc
             if playback.returncode != 0:
+                detail = ""
+                if quiet_subprocess and playback.stderr:
+                    stderr_detail = sanitize_text(playback.stderr.strip())
+                    if stderr_detail:
+                        detail = f": {stderr_detail}"
                 raise MicCtlError(
-                    f"pw-play failed (exit {playback.returncode})"
+                    f"pw-play failed (exit {playback.returncode}){detail}"
                 )
-            print("Playback finished (exit 0).")
+            emit("Playback finished (exit 0).")
+        return peak_db, rms_db
     finally:
         stop_recorder(process)
         if stderr_log is not None:
@@ -1311,6 +1367,24 @@ def cmd_test(seconds, raw, no_play, file_path, lead_in):
                 f"{sanitize_text(work_dir)}: {sanitize_text(exc)}",
                 file=sys.stderr,
             )
+
+
+def cmd_test(seconds, raw, no_play, file_path, lead_in):
+    def report(peak_db, rms_db):
+        print(
+            f"Peak: {fmt_dbfs(peak_db)} dBFS, RMS: {fmt_dbfs(rms_db)} dBFS"
+        )
+        for warning in test_warnings(peak_db, rms_db, raw):
+            print(warning, file=sys.stderr)
+
+    run_test_clip(
+        seconds,
+        raw,
+        no_play,
+        file_path,
+        lead_in,
+        on_analysis=report,
+    )
 
 
 def cmd_init(quiet=False):
@@ -1373,6 +1447,712 @@ def cmd_reset():
     )
 
 
+TUI_TEST_SECONDS = 3.0
+TUI_TEST_LEAD_IN = 1.0
+TUI_ROW_COUNT = 4
+
+
+def fmt_ui_number(value):
+    number = float(value)
+    if math.isfinite(number):
+        return f"{number:g}"
+    return str(number)
+
+
+def fmt_ui_db(value):
+    if value is None:
+        return "?"
+    number = float(value)
+    if math.isinf(number):
+        return "-inf dB"
+    if not math.isfinite(number):
+        return "? dB"
+    text = f"{number + 0.0:+.1f}"
+    if text.endswith(".0"):
+        text = text[:-2]
+    return f"{text} dB"
+
+
+def tui_addstr(window, y, x, text, attr=0):
+    try:
+        height, width = window.getmaxyx()
+    except curses.error:
+        return
+    if y < 0 or y >= height or x < 0 or x >= width:
+        return
+    available = width - x
+    if available <= 0:
+        return
+    clean = sanitize_text(text)
+    if len(clean) > available:
+        if available == 1:
+            clean = clean[:1]
+        else:
+            clean = clean[: available - 1] + "…"
+    try:
+        window.addstr(y, x, clean, attr)
+    except curses.error:
+        pass
+
+
+def collect_tui_state():
+    state = {
+        "config_path": "",
+        "attenuation": None,
+        "raw_target": None,
+        "raw_valid": False,
+        "raw_error": None,
+        "raw_percent": None,
+        "raw_muted": None,
+        "default_source": None,
+        "filter_present": False,
+        "filter_gain_db": None,
+        "filter_muted": None,
+    }
+    errors = []
+    doc = None
+    try:
+        path = config_path()
+        state["config_path"] = path
+        doc = read_config(path)
+        if doc is not None:
+            state["attenuation"] = extract_attenuation(doc)
+    except MicCtlError as exc:
+        errors.append(sanitize_text(exc))
+
+    try:
+        dump = get_pw_dump()
+    except MicCtlError as exc:
+        errors.append(sanitize_text(exc))
+        return state, errors
+
+    nodes = nodes_by_name(dump)
+    try:
+        default_source = default_source_name(dump, nodes)
+    except MicCtlError as exc:
+        errors.append(sanitize_text(exc))
+        default_source = None
+    state["default_source"] = default_source
+    state["filter_present"] = FILTER_NODE in nodes
+
+    try:
+        raw_target = resolve_live_target(dump, doc)
+    except MicCtlError as exc:
+        errors.append(sanitize_text(exc))
+        raw_target = None
+    state["raw_target"] = raw_target
+
+    raw_id = None
+    if raw_target is not None:
+        try:
+            raw_id, _raw_props = validate_raw_target_node(dump, raw_target)
+            state["raw_valid"] = True
+        except MicCtlError as exc:
+            state["raw_error"] = sanitize_text(exc)
+            errors.append(state["raw_error"])
+    if raw_id is not None:
+        try:
+            raw_volume, raw_muted = wpctl_get_volume(raw_id)
+            state["raw_percent"] = raw_volume * 100.0
+            state["raw_muted"] = raw_muted
+        except MicCtlError as exc:
+            errors.append(sanitize_text(exc))
+
+    if state["filter_present"]:
+        try:
+            filter_volume, filter_muted = wpctl_get_volume(nodes[FILTER_NODE])
+            state["filter_gain_db"] = volume_to_db(filter_volume)
+            state["filter_muted"] = filter_muted
+        except MicCtlError as exc:
+            errors.append(sanitize_text(exc))
+    return state, errors
+
+
+def call_captured(func):
+    out = io.StringIO()
+    err = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            result = func()
+    except (MicCtlError, OSError, ValueError) as exc:
+        return False, sanitize_text(exc), None
+    lines = []
+    for stream in (out, err):
+        for line in stream.getvalue().splitlines():
+            line = line.strip()
+            if line:
+                lines.append(sanitize_text(line))
+    return True, "\n".join(lines), result
+
+
+def extract_warning_lines(detail):
+    return [
+        line.strip()
+        for line in str(detail).splitlines()
+        if line.strip().startswith("Warning:")
+    ]
+
+
+class MicCtlTui:
+    def __init__(self, window):
+        self.window = window
+        self.selected = 0
+        self.pending_attenuation = None
+        self.last_test = None
+        self.help_overlay = False
+        self.message = "Loading..."
+        self.state = {}
+        self.refresh()
+
+    def refresh(self, message=None):
+        state, errors = collect_tui_state()
+        self.state = state
+        if errors:
+            error_text = sanitize_text("; ".join(errors))
+            if message is not None:
+                self.message = sanitize_text(
+                    f"{sanitize_text(message)} | {error_text}"
+                )
+            else:
+                self.message = error_text
+        elif message is not None:
+            self.message = sanitize_text(message)
+        elif self.message == "Loading...":
+            self.message = "Ready"
+
+    def _status_lines(self):
+        raw_target = self.state.get("raw_target")
+        if raw_target is None:
+            raw_display = "(none)"
+        elif self.state.get("raw_valid"):
+            raw_display = sanitize_text(raw_target)
+        else:
+            raw_display = f"{sanitize_text(raw_target)} (invalid)"
+        default_source = self.state.get("default_source") or "(unknown)"
+        node_mark = "✓" if self.state.get("filter_present") else "✗"
+        status_line = (
+            f" Status: node {node_mark} | "
+            f"default: {sanitize_text(default_source)}"
+        )
+        raw_line = f" Raw target: {raw_display}"
+        config_value = self.state.get("config_path") or "(unavailable)"
+        config_line = f" Config: {sanitize_text(config_value)}"
+
+        attenuation = self.state.get("attenuation")
+        atten_text = (
+            "?" if attenuation is None
+            else f"{fmt_ui_number(attenuation)} dB"
+        )
+        raw_percent = self.state.get("raw_percent")
+        input_text = (
+            "?" if raw_percent is None
+            else f"{fmt_ui_number(raw_percent)} %"
+        )
+        if self.state.get("filter_present"):
+            gain_text = fmt_ui_db(self.state.get("filter_gain_db"))
+        else:
+            gain_text = "?"
+        summary_line = (
+            f" Attenuation: {atten_text} | Raw input: {input_text} | "
+            f"Output gain: {gain_text}"
+        )
+        return status_line, raw_line, config_line, summary_line
+
+    def _attenuation_display(self):
+        attenuation = self.state.get("attenuation")
+        base = (
+            "?" if attenuation is None
+            else f"{fmt_ui_number(attenuation)} dB"
+        )
+        if self.pending_attenuation is not None:
+            return (
+                f"{base} (pending "
+                f"{fmt_ui_number(self.pending_attenuation)})"
+            )
+        return base
+
+    def _gain_display(self):
+        if not self.state.get("filter_present"):
+            return "?"
+        text = fmt_ui_db(self.state.get("filter_gain_db"))
+        if self.state.get("filter_muted"):
+            text += " (muted)"
+        return text
+
+    def _input_display(self):
+        percent = self.state.get("raw_percent")
+        if percent is None:
+            return "?"
+        text = f"{fmt_ui_number(percent)} %"
+        if self.state.get("raw_muted"):
+            text += " (muted)"
+        return text
+
+    def _source_display(self):
+        default = self.state.get("default_source")
+        raw_target = self.state.get("raw_target")
+        if default == FILTER_NODE:
+            return "filtered"
+        if raw_target and default == raw_target:
+            return "raw"
+        if default:
+            return sanitize_text(default)
+        return "unknown"
+
+    def _rows(self):
+        return [
+            f" [1] Suppression    ◀ {self._attenuation_display()} ▶",
+            f" [2] Output gain    ◀ {self._gain_display()} ▶",
+            f" [3] Raw input      ◀ {self._input_display()} ▶",
+            f" [4] Default source ◀ {self._source_display()} ▶",
+        ]
+
+    def _last_test_line(self):
+        if self.last_test is None:
+            return " Last test: (none)"
+        peak_db, rms_db, raw, _warnings = self.last_test
+        label = "raw" if raw else "filtered"
+        return (
+            f" Last test ({label}): Peak {fmt_dbfs(peak_db)} dBFS  "
+            f"RMS {fmt_dbfs(rms_db)} dBFS"
+        )
+
+    def _refresh_window(self):
+        try:
+            self.window.refresh()
+        except curses.error:
+            pass
+
+    def _draw_help(self, height, width):
+        lines = [
+            (" mic-ctl — Help", curses.A_BOLD),
+            ("─" * max(1, width - 1), 0),
+            (" Up / Down / Tab    Select control row", 0),
+            (" Left / Right       Adjust or toggle selected control", 0),
+            (
+                " Enter              Apply staged suppression / "
+                "toggle default source",
+                0,
+            ),
+            (" t                  Record 3s filtered and play back", 0),
+            (" T                  Record 3s raw and play back", 0),
+            (" r                  Refresh status", 0),
+            (" ?                  Close this help overlay", 0),
+            (" q                  Quit", 0),
+            ("", 0),
+            (
+                " Suppression Left/Right stages a pending value; "
+                "Enter restarts PipeWire.",
+                0,
+            ),
+            (
+                " Output gain and raw input apply live. "
+                "Default source toggles immediately.",
+                0,
+            ),
+            (
+                " Tests use a 1s lead-in then record 3s; "
+                "peak/RMS shown below.",
+                0,
+            ),
+        ]
+        for idx, (line, attr) in enumerate(lines):
+            if idx >= height:
+                break
+            tui_addstr(self.window, idx, 0, line, attr)
+
+    def draw(self):
+        try:
+            self.window.erase()
+            height, width = self.window.getmaxyx()
+        except curses.error:
+            return
+        if height <= 0 or width <= 0:
+            return
+        if height < 10 or width < 20:
+            tui_addstr(self.window, 0, 0, "mic-ctl", curses.A_BOLD)
+            if height > 1:
+                tui_addstr(self.window, 1, 0, "Too small")
+            if height > 2:
+                tui_addstr(
+                    self.window,
+                    2,
+                    0,
+                    f"need 20x10, now {width}x{height}",
+                )
+            self._refresh_window()
+            return
+        if self.help_overlay:
+            self._draw_help(height, width)
+            self._refresh_window()
+            return
+
+        status_line, raw_line, config_line, summary_line = (
+            self._status_lines()
+        )
+        rows = self._rows()
+        last_line = self._last_test_line()
+        message_line = f" Message: {self.message}"
+        help_line = (
+            " [↑↓] select [←→] adjust [Enter] apply [t/T] test "
+            "[r] refresh [?] help [q] quit"
+        )
+        rule = "─" * max(1, width - 1)
+
+        if height >= 15:
+            y = 0
+            tui_addstr(
+                self.window,
+                y,
+                0,
+                " mic-ctl — DeepFilterNet Mic",
+                curses.A_BOLD,
+            )
+            y += 1
+            tui_addstr(self.window, y, 0, rule)
+            y += 1
+            tui_addstr(self.window, y, 0, status_line)
+            y += 1
+            tui_addstr(self.window, y, 0, raw_line)
+            y += 1
+            tui_addstr(self.window, y, 0, config_line)
+            y += 1
+            tui_addstr(self.window, y, 0, summary_line)
+            y += 1
+            tui_addstr(self.window, y, 0, rule)
+            y += 1
+            for idx, row in enumerate(rows):
+                attr = curses.A_REVERSE if idx == self.selected else 0
+                tui_addstr(self.window, y, 0, row, attr)
+                y += 1
+            tui_addstr(self.window, y, 0, rule)
+            y += 1
+            tui_addstr(self.window, y, 0, last_line)
+            y += 1
+            tui_addstr(self.window, y, 0, message_line, curses.A_BOLD)
+            y += 1
+            tui_addstr(self.window, height - 1, 0, help_line)
+        else:
+            y = 0
+            tui_addstr(
+                self.window,
+                y,
+                0,
+                " mic-ctl — DeepFilterNet Mic",
+                curses.A_BOLD,
+            )
+            y += 1
+            if y < height - 1:
+                tui_addstr(self.window, y, 0, status_line)
+                y += 1
+            if y < height - 1:
+                tui_addstr(self.window, y, 0, raw_line)
+                y += 1
+            for idx, row in enumerate(rows):
+                if y >= height - 1:
+                    break
+                attr = curses.A_REVERSE if idx == self.selected else 0
+                tui_addstr(self.window, y, 0, row, attr)
+                y += 1
+            if y < height - 1:
+                tui_addstr(self.window, y, 0, last_line)
+                y += 1
+            if y < height - 1:
+                tui_addstr(self.window, y, 0, message_line, curses.A_BOLD)
+                y += 1
+            tui_addstr(self.window, height - 1, 0, help_line)
+        self._refresh_window()
+
+    def _apply_attenuation(self):
+        value = self.pending_attenuation
+        if value is None:
+            value = self.state.get("attenuation")
+        if value is None:
+            self.message = "Attenuation unavailable; cannot apply"
+            return
+        self.message = (
+            f"Restarting... applying attenuation {fmt_ui_number(value)} dB"
+        )
+        self.draw()
+        ok, detail, _result = call_captured(
+            lambda: apply_suppress(value)
+        )
+        if ok:
+            self.pending_attenuation = None
+            self.refresh(
+                message=f"Attenuation applied: {fmt_ui_number(value)} dB"
+            )
+        else:
+            self.message = sanitize_text(f"Error: {detail}")
+
+    def _adjust_gain(self, delta):
+        if not self.state.get("filter_present"):
+            self.message = "deepfilter_source is not present"
+            return
+        current = self.state.get("filter_gain_db")
+        if current is None or not math.isfinite(current):
+            base = 0.0
+        else:
+            base = current
+        new_value = max(-24.0, min(10.0, base + delta))
+        self.message = f"Setting output gain to {fmt_ui_db(new_value)}..."
+        self.draw()
+        ok, detail, _result = call_captured(
+            lambda: apply_gain(new_value)
+        )
+        if ok:
+            message = f"Output gain set to {fmt_ui_db(new_value)}"
+            warnings = extract_warning_lines(detail)
+            if warnings:
+                message = f"{message} {' '.join(warnings)}"
+            self.refresh(message=message)
+        else:
+            self.message = sanitize_text(f"Error: {detail}")
+
+    def _adjust_input(self, delta):
+        current = self.state.get("raw_percent")
+        if current is None:
+            self.message = (
+                self.state.get("raw_error") or "Raw input unavailable"
+            )
+            return
+        new_value = max(0.0, min(100.0, current + delta * 5.0))
+        self.message = f"Setting raw input to {fmt_ui_number(new_value)}%..."
+        self.draw()
+        ok, detail, _result = call_captured(
+            lambda: apply_input(new_value)
+        )
+        if ok:
+            message = f"Raw input set to {fmt_ui_number(new_value)}%"
+            warnings = extract_warning_lines(detail)
+            if warnings:
+                message = f"{message} {' '.join(warnings)}"
+            self.refresh(message=message)
+        else:
+            self.message = sanitize_text(f"Error: {detail}")
+
+    def _toggle_source(self):
+        default_source = self.state.get("default_source")
+        if default_source == FILTER_NODE:
+            target = "raw"
+        else:
+            target = "filtered"
+        self.message = f"Setting default source to {target}..."
+        self.draw()
+        ok, detail, _result = call_captured(
+            lambda: apply_source(target)
+        )
+        if ok:
+            self.refresh(message=f"Default source set to {target}")
+        else:
+            self.message = sanitize_text(f"Error: {detail}")
+
+    def adjust(self, delta):
+        if self.selected == 0:
+            attenuation = self.state.get("attenuation")
+            if attenuation is None:
+                self.message = (
+                    "Attenuation unavailable (config missing or malformed)"
+                )
+                return
+            base = (
+                self.pending_attenuation
+                if self.pending_attenuation is not None
+                else attenuation
+            )
+            new_value = max(0.0, min(100.0, base + delta * 5.0))
+            if abs(new_value - attenuation) < 1e-9:
+                self.pending_attenuation = None
+                self.message = (
+                    f"Attenuation unchanged at "
+                    f"{fmt_ui_number(attenuation)} dB"
+                )
+            else:
+                self.pending_attenuation = new_value
+                self.message = (
+                    f"Staged attenuation {fmt_ui_number(new_value)} dB "
+                    "(pending); press Enter to apply (restarts PipeWire)"
+                )
+        elif self.selected == 1:
+            self._adjust_gain(delta)
+        elif self.selected == 2:
+            self._adjust_input(delta)
+        elif self.selected == 3:
+            self._toggle_source()
+
+    def activate(self):
+        if self.selected == 0:
+            self._apply_attenuation()
+        elif self.selected == 3:
+            self._toggle_source()
+        elif self.selected == 1:
+            self.message = "Output gain is applied live with Left/Right"
+        elif self.selected == 2:
+            self.message = "Raw input is applied live with Left/Right"
+
+    def run_test(self, raw):
+        label = "raw" if raw else "filtered"
+        base_message = f"Recording {TUI_TEST_SECONDS:g}s — speak now"
+        self.message = base_message
+        self.draw()
+        analysis_done = False
+
+        def countdown(phase, remaining):
+            seconds_left = max(0, int(math.ceil(remaining)))
+            if phase == "lead-in":
+                text = f"{base_message} (starting in {seconds_left}s)"
+            else:
+                text = f"{base_message} ({seconds_left}s left)"
+            if text != self.message:
+                self.message = text
+                self.draw()
+
+        def progress(message):
+            if message.startswith("Recording "):
+                return
+            if message != self.message:
+                self.message = message
+                self.draw()
+
+        def on_analysis(peak_db, rms_db):
+            nonlocal analysis_done
+            analysis_done = True
+            warnings = test_warnings(peak_db, rms_db, bool(raw))
+            self.last_test = (peak_db, rms_db, bool(raw), warnings)
+            if warnings:
+                self.message = sanitize_text(" ".join(warnings))
+            else:
+                self.message = sanitize_text(
+                    f"Test complete ({label}): "
+                    f"Peak {fmt_dbfs(peak_db)} dBFS, "
+                    f"RMS {fmt_dbfs(rms_db)} dBFS"
+                )
+            self.draw()
+
+        def work():
+            return run_test_clip(
+                TUI_TEST_SECONDS,
+                raw,
+                False,
+                None,
+                TUI_TEST_LEAD_IN,
+                progress=progress,
+                countdown=countdown,
+                on_analysis=on_analysis,
+                quiet_subprocess=True,
+            )
+
+        ok, detail, result = call_captured(work)
+        if not ok:
+            if analysis_done:
+                message = f"Playback failed: {detail}"
+                warnings = self.last_test[3] if self.last_test else []
+                if warnings:
+                    message = f"{message} — {' '.join(warnings)}"
+                self.message = sanitize_text(message)
+            else:
+                self.message = sanitize_text(f"Test failed: {detail}")
+            self.draw()
+            return
+        if not analysis_done:
+            peak_db, rms_db = result
+            warnings = test_warnings(peak_db, rms_db, bool(raw))
+            self.last_test = (peak_db, rms_db, bool(raw), warnings)
+        peak_db, rms_db, _raw_flag, warnings = self.last_test
+        if warnings:
+            self.message = sanitize_text(" ".join(warnings))
+        else:
+            self.message = sanitize_text(
+                f"Test complete ({label}): Peak {fmt_dbfs(peak_db)} dBFS, "
+                f"RMS {fmt_dbfs(rms_db)} dBFS"
+            )
+        self.draw()
+
+    def run(self):
+        resize_key = getattr(curses, "KEY_RESIZE", -1)
+        enter_keys = {10, 13, getattr(curses, "KEY_ENTER", -1)}
+        backtab_key = getattr(curses, "KEY_BTAB", -1)
+        while True:
+            self.draw()
+            try:
+                key = self.window.getch()
+            except KeyboardInterrupt:
+                return
+            except curses.error:
+                return
+            if key == -1:
+                continue
+            if key == resize_key:
+                continue
+            if self.help_overlay:
+                if key == ord("?"):
+                    self.help_overlay = False
+                elif key == ord("q"):
+                    return
+                continue
+            if key == ord("q"):
+                return
+            if key == ord("?"):
+                self.help_overlay = True
+                continue
+            if key == ord("r"):
+                self.refresh(message="Refreshed")
+                continue
+            if key == ord("t"):
+                self.run_test(False)
+                continue
+            if key == ord("T"):
+                self.run_test(True)
+                continue
+            if key == curses.KEY_UP:
+                self.selected = (self.selected - 1) % TUI_ROW_COUNT
+                continue
+            if key == curses.KEY_DOWN:
+                self.selected = (self.selected + 1) % TUI_ROW_COUNT
+                continue
+            if key == ord("\t"):
+                self.selected = (self.selected + 1) % TUI_ROW_COUNT
+                continue
+            if key == backtab_key:
+                self.selected = (self.selected - 1) % TUI_ROW_COUNT
+                continue
+            if key == curses.KEY_LEFT:
+                self.adjust(-1)
+                continue
+            if key == curses.KEY_RIGHT:
+                self.adjust(1)
+                continue
+            if key in enter_keys:
+                self.activate()
+                continue
+
+
+def _tui_main(window):
+    try:
+        curses.curs_set(0)
+    except curses.error:
+        pass
+    try:
+        window.keypad(True)
+    except curses.error:
+        pass
+    MicCtlTui(window).run()
+
+
+def cmd_tui():
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise MicCtlError(
+            "tui requires an interactive terminal "
+            "(stdin and stdout must be TTYs)"
+        )
+    try:
+        curses.wrapper(_tui_main)
+    except curses.error as exc:
+        raise MicCtlError(
+            f"cannot start tui: {sanitize_text(exc)}"
+        ) from exc
+
+
 def bounded_arg(value, low, high, name):
     try:
         return validate_bounded(value, low, high, name)
@@ -1406,10 +2186,15 @@ def build_parser():
     parser = argparse.ArgumentParser(
         prog="mic-ctl",
         description="CLI-only microphone tuner for PipeWire and DeepFilterNet.",
+        epilog="Run without a command to launch the interactive TUI.",
     )
-    subparsers = parser.add_subparsers(
-        dest="command", metavar="COMMAND", required=True
+    subparsers = parser.add_subparsers(dest="command", metavar="COMMAND")
+    parser.set_defaults(func=lambda _args: cmd_tui())
+
+    tui_parser = subparsers.add_parser(
+        "tui", help="launch the interactive terminal UI"
     )
+    tui_parser.set_defaults(func=lambda _args: cmd_tui())
 
     status_parser = subparsers.add_parser(
         "status", help="show config and live PipeWire state"
