@@ -1220,6 +1220,10 @@ def cmd_test(seconds, raw, no_play, file_path, lead_in):
                 break
             time.sleep(min(0.1, remaining))
 
+        # pw-record (PipeWire 1.6.6) exits 1 after finalizing the WAV on
+        # SIGINT/SIGTERM. Allow that only when we stopped a still-running
+        # recorder; analyze_wav below validates the file.
+        stopped_by_us = process.poll() is None
         stop_recorder(process)
         if stderr_log is not None:
             try:
@@ -1237,7 +1241,9 @@ def cmd_test(seconds, raw, no_play, file_path, lead_in):
             128 + signal.SIGINT,
             128 + signal.SIGTERM,
         }
-        if returncode not in accepted:
+        if returncode not in accepted and not (
+            stopped_by_us and returncode == 1
+        ):
             detail = f": {sanitize_text(stderr_text)}" if stderr_text else ""
             raise MicCtlError(f"pw-record failed (exit {returncode}){detail}")
         if not os.path.exists(recording_path):
