@@ -1,9 +1,9 @@
 # mic-ctl
 
 CLI-only microphone tuner for PipeWire and DeepFilterNet. It manages a user
-PipeWire filter-chain configuration for DeepFilterNet, adjusts live input and
-output gains, switches the default source, and records test clips with peak/RMS
-analysis. No GUI, no EasyEffects.
+PipeWire filter-chain configuration for DeepFilterNet (attenuation limit and
+Post Filter Beta), adjusts live input and output gains, switches the default
+source, and records test clips with peak/RMS analysis. No GUI, no EasyEffects.
 
 ## Requirements
 
@@ -77,12 +77,13 @@ config capture target, then dynamic detection. Live commands validate that the
 resolved raw target is a non-monitor `Audio/Source` node (and not
 `deepfilter_source` or `capture.deepfilter_source`) before using it.
 
-`mic-ctl init` creates the config with attenuation `40.0` if missing. If the
-config already exists, it preserves the attenuation limit and rewrites the
-plugin path to the current `MIC_CTL_PLUGIN` value without restarting PipeWire.
-Malformed existing configs are backed up to `<path>.bad-<timestamp>` and
-recreated with defaults. Use `mic-ctl init --quiet` for home-manager or other
-activation scripts.
+`mic-ctl init` creates the config with attenuation `40.0` and Post Filter Beta
+`0.0` if missing. If the config already exists, it preserves the attenuation
+limit and Post Filter Beta (adding Post Filter Beta `0.0` when absent) and
+rewrites the plugin path to the current `MIC_CTL_PLUGIN` value without
+restarting PipeWire. Malformed existing configs are backed up to
+`<path>.bad-<timestamp>` and recreated with defaults. Use `mic-ctl init
+--quiet` for home-manager or other activation scripts.
 
 ## Commands
 
@@ -90,6 +91,7 @@ activation scripts.
 mic-ctl tui
 mic-ctl status
 mic-ctl suppress <0-100>
+mic-ctl postfilter <0-0.05>
 mic-ctl gain <-24..+10>
 mic-ctl input <0-100>
 mic-ctl source filtered|raw
@@ -112,13 +114,15 @@ mic-ctl
 Both stdin and stdout must be TTYs; when either is redirected, `mic-ctl` prints
 an error and exits `1` instead of hanging. The UI shows the config path, raw
 microphone target, default source, `deepfilter_source` presence, attenuation
-limit, raw input percent, output gain dB, last test peak/RMS, and a transient
-message line. It is resize-safe, requires at least a `20x10` terminal for the
-status/hint/last-test/message layout, and shows a small-terminal message
-otherwise. The selected control row has a contextual hint explaining what
-`Left`/`Right` do and whether the change is staged (`Enter`) or live. On
-narrow terminals the hint switches to a short form (for example
-`← less · → more`); the full text remains available in the help overlay.
+limit, Post Filter Beta, raw input percent, output gain dB, last test peak/RMS,
+and a transient message line. It is resize-safe, requires at least a `20x10`
+terminal (all five control rows, hint, last-test, message, and help stay
+visible at `20x10`; status headers appear from 11 rows up), and shows a
+small-terminal message otherwise. The selected control row has a contextual
+hint explaining what `Left`/`Right` do and whether the change is staged
+(`Enter`) or live. On narrow terminals the hint switches to a short form (for
+example `← less · → more`); the full text remains available in the help
+overlay.
 
 Controls:
 
@@ -128,6 +132,11 @@ Controls:
     `40 dB (pending 35)`) without restarting audio. `←` reduces suppression
     (more room noise, fuller voice); `→` increases it (cleaner, quieter). The
     message states which effect the staged value gives.
+  - Post filter β: `-0.01`/`+0.01` clamped to `0..0.05`, staged as pending
+    (e.g. `0.02 (pending 0.03)`) without restarting audio. `←` reduces residual
+    filtering (more residual noise); `→` increases it (cleaner, more residual
+    suppression). `0` is off. The message states which effect the staged
+    value gives.
   - Output gain: `-1`/`+1 dB` clamped to `-24..+10`, applied live and unmuted.
     `←` is quieter for others, `→` is louder; messages state the direction.
   - Raw input: `-5`/`+5 %` clamped to `0..100`, applied live and unmuted.
@@ -135,8 +144,9 @@ Controls:
     `65%` about clipping.
   - Default source: toggle `filtered` (denoised) / `raw` (unfiltered) and
     apply live
-- `Enter`: apply staged suppression via the existing `suppress` path (restarts
-  PipeWire, briefly interrupting audio) or toggle the default source
+- `Enter`: apply staged suppression and Post Filter Beta via the filter
+  settings path (restarts PipeWire, briefly interrupting audio) or toggle the
+  default source
 - `t`: record 3 seconds from filtered `deepfilter_source` and play it back
 - `T`: record 3 seconds from the raw microphone and play it back
 - `r`: refresh status
@@ -147,7 +157,8 @@ Controls:
 
 The contextual hint line updates when you select a row. After applying or
 adjusting, the message line reports the value and direction/effect
-(`louder`/`quieter`, or `more`/`less suppression`). Output-gain boundary
+(`louder`/`quieter`, `more`/`less suppression`, or `more`/`less residual
+filtering`). Output-gain boundary
 messages account for PipeWire's two-decimal volume readback (for example
 `+10 dB` can read back as `+10.04 dB`), so repeated outward presses report
 `max`/`min` instead of a misleading direction.
@@ -159,12 +170,20 @@ selected row.
 
 ### `status`
 
-Print the config path, configured attenuation limit, raw microphone target and
-gain (including muted/unmuted state), filtered output gain, default source, and
-whether `deepfilter_source` is present.
+Print the config path, configured attenuation limit and Post Filter Beta, raw
+microphone target and gain (including muted/unmuted state), filtered output
+gain, default source, and whether `deepfilter_source` is present.
 
 ```sh
 mic-ctl status
+```
+
+Example output excerpt:
+
+```text
+Config: /home/user/.config/pipewire/pipewire.conf.d/99-deepfilter.conf
+Attenuation: 40 dB
+Post filter beta: 0.02
 ```
 
 ### `suppress <0-100>`
@@ -176,9 +195,10 @@ rewrite the file, then restart the user PipeWire services:
 systemctl --user restart pipewire.service pipewire-pulse.service wireplumber.service
 ```
 
-Lower values mean less suppression. Before writing, it verifies that the
-resolved raw microphone target exists in the current `pw-dump`, and fails
-clearly if PipeWire is unavailable. **This restarts PipeWire and briefly
+Lower values mean less suppression. The command preserves the existing Post
+Filter Beta (default `0.0` when no config exists). Before writing, it verifies
+that the resolved raw microphone target exists in the current `pw-dump`, and
+fails clearly if PipeWire is unavailable. **This restarts PipeWire and briefly
 interrupts audio.** It waits up to about 8 seconds for both `deepfilter_source`
 and the raw target to reappear. If the restart fails or either node is missing,
 the previous config is restored atomically (or removed if none existed),
@@ -187,6 +207,21 @@ nonzero with a clear error.
 
 ```sh
 mic-ctl suppress 40
+```
+
+### `postfilter <0-0.05>`
+
+Set DeepFilterNet `Post Filter Beta` in the user config while preserving the
+configured attenuation limit (default `40.0` when no config exists). `0`
+disables post filtering; higher values apply more residual noise suppression.
+It atomically rewrites the config, verifies the raw microphone target, restarts
+the user PipeWire services, waits for `deepfilter_source` and the raw target to
+reappear, and rolls back on failure like `suppress`. **This restarts PipeWire
+and briefly interrupts audio.**
+
+```sh
+mic-ctl postfilter 0.02
+mic-ctl postfilter 0
 ```
 
 ### `gain <-24..+10>`
@@ -265,8 +300,9 @@ raising the raw input with `mic-ctl input <N>`.
 
 ### `init [--quiet]`
 
-Create or update the user config without restarting PipeWire. `--quiet`
-suppresses output on success. Requires `MIC_CTL_PLUGIN`.
+Create or update the user config without restarting PipeWire. Existing
+attenuation and Post Filter Beta values are preserved (defaults `40.0` and
+`0.0`). `--quiet` suppresses output on success. Requires `MIC_CTL_PLUGIN`.
 
 ```sh
 mic-ctl init
@@ -275,9 +311,10 @@ mic-ctl init --quiet
 
 ### `reset`
 
-Set attenuation back to `40.0 dB` and output gain to `0 dB` (equivalent to
-`suppress 40` followed by `gain 0`). This restarts PipeWire, briefly
-interrupting audio.
+Set attenuation back to `40.0 dB`, Post Filter Beta back to `0`, and output
+gain to `0 dB` (equivalent to `suppress 40`, `postfilter 0`, and `gain 0`,
+except both filter values are written in one restart). This restarts PipeWire,
+briefly interrupting audio.
 
 ```sh
 mic-ctl reset

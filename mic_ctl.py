@@ -21,6 +21,9 @@ CONFIG_SUBPATH = os.path.join(
     "pipewire", "pipewire.conf.d", "99-deepfilter.conf"
 )
 DEFAULT_ATTENUATION = 40.0
+POSTFILTER_CONTROL = "Post Filter Beta"
+DEFAULT_POSTFILTER = 0.0
+POSTFILTER_MAX = 0.05
 FILTER_NODE = "deepfilter_source"
 RESTART_SERVICES = [
     "pipewire.service",
@@ -83,7 +86,7 @@ def require_plugin():
 def validate_float(value, name="value"):
     try:
         number = float(value)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise MicCtlError(
             f"invalid {name}: {sanitize_text(value)!r}"
         ) from exc
@@ -101,6 +104,10 @@ def validate_bounded(value, low, high, name="value"):
 
 def validate_percent(value, name="value"):
     return validate_bounded(value, 0.0, 100.0, name)
+
+
+def validate_postfilter(value, name="post-filter beta"):
+    return validate_bounded(value, 0.0, POSTFILTER_MAX, name)
 
 
 def validate_gain(value):
@@ -135,6 +142,10 @@ def fmt_atten(value):
     if text.endswith("."):
         text += "0"
     return text
+
+
+def fmt_beta(value):
+    return f"{float(value):g}"
 
 
 def fmt_volume(value):
@@ -247,6 +258,27 @@ def extract_attenuation(doc, default=DEFAULT_ATTENUATION):
     return default
 
 
+def extract_postfilter(doc, default=DEFAULT_POSTFILTER):
+    if doc is None:
+        return default
+    for _args, node in iter_filter_nodes(doc):
+        control = node.get("control")
+        if isinstance(control, dict) and POSTFILTER_CONTROL in control:
+            raw_value = control[POSTFILTER_CONTROL]
+            if type(raw_value) not in (int, float):
+                raise ConfigMalformedError(
+                    f"invalid '{POSTFILTER_CONTROL}' in config: "
+                    "expected a JSON number"
+                )
+            try:
+                return validate_postfilter(raw_value)
+            except MicCtlError as exc:
+                raise ConfigMalformedError(
+                    f"invalid '{POSTFILTER_CONTROL}' in config: {exc}"
+                ) from exc
+    return default
+
+
 def extract_target(doc):
     if doc is None:
         return None
@@ -259,7 +291,7 @@ def extract_target(doc):
     return None
 
 
-def build_config(plugin, attenuation, target):
+def build_config(plugin, attenuation, target, postfilter=DEFAULT_POSTFILTER):
     return {
         "context.modules": [
             {
@@ -276,7 +308,8 @@ def build_config(plugin, attenuation, target):
                                 "plugin": plugin,
                                 "label": "deep_filter_mono",
                                 "control": {
-                                    "Attenuation Limit (dB)": float(attenuation)
+                                    "Attenuation Limit (dB)": float(attenuation),
+                                    POSTFILTER_CONTROL: float(postfilter),
                                 },
                             }
                         ]
@@ -712,8 +745,10 @@ def cmd_status():
     doc = read_config(path)
     if doc is None:
         attenuation_text = "missing"
+        postfilter_text = "missing"
     else:
         attenuation_text = f"{fmt_atten(extract_attenuation(doc))} dB"
+        postfilter_text = fmt_beta(extract_postfilter(doc))
 
     dump = get_pw_dump()
     nodes = nodes_by_name(dump)
@@ -754,6 +789,7 @@ def cmd_status():
 
     print(f"Config: {sanitize_text(path)}")
     print(f"Attenuation: {attenuation_text}")
+    print(f"Post filter beta: {postfilter_text}")
     print(
         "Raw target: "
         + (sanitize_text(target) if target else "(none)")
@@ -824,8 +860,9 @@ def rollback_config(path, old_bytes, restart_command):
     return "; ".join(notes)
 
 
-def apply_suppress(value):
-    attenuation = validate_percent(value, "attenuation")
+def apply_filter_settings(attenuation, postfilter):
+    attenuation = validate_percent(attenuation, "attenuation")
+    postfilter = validate_postfilter(postfilter)
     plugin = require_plugin()
     path = config_path()
     old_bytes = read_file_bytes(path)
@@ -848,12 +885,14 @@ def apply_suppress(value):
             "set MIC_CTL_RAW_TARGET"
         )
     validate_raw_target_node(dump, target)
-    doc = build_config(plugin, attenuation, target)
+    doc = build_config(plugin, attenuation, target, postfilter)
     write_config_atomic(path, doc)
     print(
         f"Updated {sanitize_text(path)}: "
         f"Attenuation Limit (dB) = {fmt_atten(attenuation)} "
-        "(lower = less suppression)."
+        "(lower = less suppression), "
+        f"{POSTFILTER_CONTROL} = {fmt_beta(postfilter)} "
+        "(0 = off, higher = more residual noise suppression)."
     )
     print(
         "Restarting user PipeWire services; audio will briefly interrupt...",
@@ -873,14 +912,40 @@ def apply_suppress(value):
     if primary_error is not None:
         rollback_notes = rollback_config(path, old_bytes, restart_command)
         raise MicCtlError(
-            f"failed to apply attenuation {fmt_atten(attenuation)} dB: "
+            f"failed to apply attenuation {fmt_atten(attenuation)} dB and "
+            f"{POSTFILTER_CONTROL} {fmt_beta(postfilter)}: "
             f"{sanitize_text(primary_error)}; rollback: "
             f"{sanitize_text(rollback_notes)}"
         ) from primary_error
     print(
         f"{FILTER_NODE} is active with raw target {sanitize_text(target)} "
-        f"(attenuation {fmt_atten(attenuation)} dB)."
+        f"(attenuation {fmt_atten(attenuation)} dB, "
+        f"{POSTFILTER_CONTROL} {fmt_beta(postfilter)})."
     )
+
+
+def apply_suppress(value):
+    attenuation = validate_percent(value, "attenuation")
+    path = config_path()
+    old_bytes = read_file_bytes(path)
+    existing = (
+        parse_config_bytes(old_bytes, path)
+        if old_bytes is not None
+        else None
+    )
+    apply_filter_settings(attenuation, extract_postfilter(existing))
+
+
+def apply_postfilter(value):
+    postfilter = validate_postfilter(value)
+    path = config_path()
+    old_bytes = read_file_bytes(path)
+    existing = (
+        parse_config_bytes(old_bytes, path)
+        if old_bytes is not None
+        else None
+    )
+    apply_filter_settings(extract_attenuation(existing), postfilter)
 
 
 def apply_gain(value):
@@ -1393,11 +1458,13 @@ def cmd_init(quiet=False):
     old_bytes = read_file_bytes(path)
     existing = None
     attenuation = DEFAULT_ATTENUATION
+    postfilter = DEFAULT_POSTFILTER
     recreated = False
     if old_bytes is not None:
         try:
             existing = parse_config_bytes(old_bytes, path)
             attenuation = extract_attenuation(existing)
+            postfilter = extract_postfilter(existing)
         except ConfigMalformedError as exc:
             try:
                 backup = backup_config(path, old_bytes)
@@ -1414,14 +1481,16 @@ def cmd_init(quiet=False):
                 )
             existing = None
             attenuation = DEFAULT_ATTENUATION
+            postfilter = DEFAULT_POSTFILTER
             recreated = True
     target = resolve_init_target(existing)
-    doc = build_config(plugin, attenuation, target)
+    doc = build_config(plugin, attenuation, target, postfilter)
     if existing is not None and existing == doc:
         if not quiet:
             print(
                 f"Config OK: {sanitize_text(path)} "
-                f"(attenuation {fmt_atten(attenuation)} dB)."
+                f"(attenuation {fmt_atten(attenuation)} dB, "
+                f"{POSTFILTER_CONTROL} {fmt_beta(postfilter)})."
             )
         return
     write_config_atomic(path, doc)
@@ -1434,22 +1503,23 @@ def cmd_init(quiet=False):
             verb = "Created"
         print(
             f"{verb} {sanitize_text(path)} "
-            f"(attenuation {fmt_atten(attenuation)} dB)."
+            f"(attenuation {fmt_atten(attenuation)} dB, "
+            f"{POSTFILTER_CONTROL} {fmt_beta(postfilter)})."
         )
 
 
 def cmd_reset():
-    apply_suppress(DEFAULT_ATTENUATION)
+    apply_filter_settings(DEFAULT_ATTENUATION, DEFAULT_POSTFILTER)
     apply_gain(0.0)
     print(
-        "Reset complete: attenuation 40.0 dB, output gain +0.0 dB "
-        "(PipeWire was restarted)."
+        "Reset complete: attenuation 40.0 dB, Post Filter Beta 0, "
+        "output gain +0.0 dB (PipeWire was restarted)."
     )
 
 
 TUI_TEST_SECONDS = 3.0
 TUI_TEST_LEAD_IN = 1.0
-TUI_ROW_COUNT = 4
+TUI_ROW_COUNT = 5
 
 
 def fmt_ui_number(value):
@@ -1499,6 +1569,7 @@ def collect_tui_state():
     state = {
         "config_path": "",
         "attenuation": None,
+        "postfilter": None,
         "raw_target": None,
         "raw_valid": False,
         "raw_error": None,
@@ -1517,6 +1588,7 @@ def collect_tui_state():
         doc = read_config(path)
         if doc is not None:
             state["attenuation"] = extract_attenuation(doc)
+            state["postfilter"] = extract_postfilter(doc)
     except MicCtlError as exc:
         errors.append(sanitize_text(exc))
 
@@ -1598,6 +1670,7 @@ class MicCtlTui:
         self.window = window
         self.selected = 0
         self.pending_attenuation = None
+        self.pending_postfilter = None
         self.last_test = None
         self.help_overlay = False
         self.help_offset = 0
@@ -1672,6 +1745,16 @@ class MicCtlTui:
             )
         return base
 
+    def _postfilter_display(self):
+        postfilter = self.state.get("postfilter")
+        base = "?" if postfilter is None else fmt_ui_number(postfilter)
+        if self.pending_postfilter is not None:
+            return (
+                f"{base} (pending "
+                f"{fmt_ui_number(self.pending_postfilter)})"
+            )
+        return base
+
     def _gain_display(self):
         if not self.state.get("filter_present"):
             return "?"
@@ -1706,6 +1789,7 @@ class MicCtlTui:
             f" [2] Output gain    ◀ {self._gain_display()} ▶",
             f" [3] Raw input      ◀ {self._input_display()} ▶",
             f" [4] Default source ◀ {self._source_display()} ▶",
+            f" [5] Post filter β  ◀ {self._postfilter_display()} ▶",
         ]
 
     def _last_test_line(self):
@@ -1728,12 +1812,15 @@ class MicCtlTui:
             "→ louder (+5%) live; >65% may clip",
             " Hint: ←/→ or Enter toggles default mic: "
             "filtered (clean) ↔ raw",
+            " Hint: ← less residual filtering · "
+            "→ more (cleaner); Enter applies",
         )
         narrow = (
             " ← less · → more",
             " ← quiet · → loud",
             " ← quiet · → loud",
             " ←/→ filtered/raw",
+            " ← less · → more",
         )
         hints = full if width is None or width >= 78 else narrow
         return hints[self.selected % len(hints)]
@@ -1751,8 +1838,8 @@ class MicCtlTui:
             (" Up / Down / Tab    Select control row", 0),
             (" Left / Right       Adjust or toggle selected control", 0),
             (
-                " Enter              Apply staged suppression / "
-                "toggle default source",
+                " Enter              Apply staged attenuation/post filter "
+                "or toggle source",
                 0,
             ),
             (" t                  Record 3s filtered and play back", 0),
@@ -1768,6 +1855,16 @@ class MicCtlTui:
             ),
             (
                 " Suppression stages; Enter applies "
+                "(restarts PipeWire).",
+                0,
+            ),
+            (
+                " Post filter: ← less residual filtering, → cleaner; "
+                "0 = off, max 0.05.",
+                0,
+            ),
+            (
+                " Post filter stages with suppression; Enter applies "
                 "(restarts PipeWire).",
                 0,
             ),
@@ -1853,7 +1950,7 @@ class MicCtlTui:
         )
         rule = "─" * max(1, width - 1)
 
-        if height >= 15:
+        if height >= 16:
             y = 0
             tui_addstr(
                 self.window,
@@ -1871,7 +1968,7 @@ class MicCtlTui:
             y += 1
             tui_addstr(self.window, y, 0, config_line)
             y += 1
-            if height >= 16:
+            if height >= 17:
                 tui_addstr(self.window, y, 0, summary_line)
                 y += 1
             tui_addstr(self.window, y, 0, rule)
@@ -1899,16 +1996,16 @@ class MicCtlTui:
                 curses.A_BOLD,
             )
             y += 1
-            if y < height - 1:
+            if height >= 11:
                 tui_addstr(self.window, y, 0, status_line)
                 y += 1
-            if height >= 11 and y < height - 1:
+            if height >= 12:
                 tui_addstr(self.window, y, 0, raw_line)
                 y += 1
-            if height >= 12 and y < height - 1:
+            if height >= 13:
                 tui_addstr(self.window, y, 0, config_line)
                 y += 1
-            if height >= 13 and y < height - 1:
+            if height >= 14:
                 tui_addstr(self.window, y, 0, summary_line)
                 y += 1
             for idx, row in enumerate(rows):
@@ -1917,44 +2014,57 @@ class MicCtlTui:
                 attr = curses.A_REVERSE if idx == self.selected else 0
                 tui_addstr(self.window, y, 0, row, attr)
                 y += 1
-            if y < height - 1:
-                tui_addstr(self.window, y, 0, hint_line)
-                y += 1
-            if y < height - 1:
-                tui_addstr(self.window, y, 0, last_line)
-                y += 1
-            if y < height - 1:
-                tui_addstr(self.window, y, 0, message_line, curses.A_BOLD)
-                y += 1
+            tui_addstr(self.window, height - 4, 0, hint_line)
+            tui_addstr(self.window, height - 3, 0, last_line)
+            tui_addstr(
+                self.window, height - 2, 0, message_line, curses.A_BOLD
+            )
             tui_addstr(self.window, height - 1, 0, help_line)
         self._refresh_window()
 
-    def _apply_attenuation(self):
-        previous = self.state.get("attenuation")
-        value = self.pending_attenuation
-        if value is None:
-            value = self.state.get("attenuation")
-        if value is None:
+    def _apply_filter_settings(self):
+        previous_attenuation = self.state.get("attenuation")
+        previous_postfilter = self.state.get("postfilter")
+        attenuation = self.pending_attenuation
+        if attenuation is None:
+            attenuation = previous_attenuation
+        postfilter = self.pending_postfilter
+        if postfilter is None:
+            postfilter = previous_postfilter
+        if attenuation is None:
             self.message = "Attenuation unavailable; cannot apply"
             return
+        if postfilter is None:
+            self.message = "Post filter unavailable; cannot apply"
+            return
         self.message = (
-            f"Restarting... applying attenuation {fmt_ui_number(value)} dB"
+            f"Restarting... applying attenuation "
+            f"{fmt_ui_number(attenuation)} dB and post filter "
+            f"{fmt_ui_number(postfilter)}"
         )
         self.draw()
         ok, detail, _result = call_captured(
-            lambda: apply_suppress(value)
+            lambda: apply_filter_settings(attenuation, postfilter)
         )
         if ok:
             self.pending_attenuation = None
-            effect = ""
-            if previous is not None:
-                if value > previous:
-                    effect = " (more suppression)"
-                elif value < previous:
-                    effect = " (less suppression)"
+            self.pending_postfilter = None
+            effects = []
+            if previous_attenuation is not None:
+                if attenuation > previous_attenuation:
+                    effects.append("more suppression")
+                elif attenuation < previous_attenuation:
+                    effects.append("less suppression")
+            if previous_postfilter is not None:
+                if postfilter > previous_postfilter:
+                    effects.append("more residual filtering")
+                elif postfilter < previous_postfilter:
+                    effects.append("less residual filtering")
+            effect = f" ({', '.join(effects)})" if effects else ""
             self.refresh(
                 message=(
-                    f"Attenuation applied: {fmt_ui_number(value)} dB"
+                    f"Attenuation {fmt_ui_number(attenuation)} dB, "
+                    f"post filter {fmt_ui_number(postfilter)} applied"
                     f"{effect}"
                 )
             )
@@ -2133,10 +2243,43 @@ class MicCtlTui:
             self._adjust_input(delta)
         elif self.selected == 3:
             self._toggle_source()
+        elif self.selected == 4:
+            postfilter = self.state.get("postfilter")
+            if postfilter is None:
+                self.message = (
+                    "Post filter unavailable (config missing or malformed)"
+                )
+                return
+            base = (
+                self.pending_postfilter
+                if self.pending_postfilter is not None
+                else postfilter
+            )
+            new_value = round(
+                max(0.0, min(POSTFILTER_MAX, base + delta * 0.01)), 5
+            )
+            if abs(new_value - postfilter) < 1e-9:
+                self.pending_postfilter = None
+                self.message = (
+                    f"Post filter unchanged at "
+                    f"{fmt_ui_number(postfilter)}"
+                )
+            else:
+                self.pending_postfilter = new_value
+                if new_value > postfilter:
+                    effect = (
+                        "more post-filter: residual suppression/cleaner"
+                    )
+                else:
+                    effect = "less post-filter: more residual noise"
+                self.message = sanitize_text(
+                    f"Staged post filter {fmt_ui_number(new_value)} "
+                    f"({effect}); Enter applies"
+                )
 
     def activate(self):
-        if self.selected == 0:
-            self._apply_attenuation()
+        if self.selected == 0 or self.selected == 4:
+            self._apply_filter_settings()
         elif self.selected == 3:
             self._toggle_source()
         elif self.selected == 1:
@@ -2346,6 +2489,10 @@ def percentage_arg(value):
     return bounded_arg(value, 0.0, 100.0, "value")
 
 
+def postfilter_arg(value):
+    return bounded_arg(value, 0.0, POSTFILTER_MAX, "post-filter beta")
+
+
 def gain_arg(value):
     return bounded_arg(value, -24.0, 10.0, "gain")
 
@@ -2394,6 +2541,26 @@ def build_parser():
         help="Attenuation Limit in dB; lower = less suppression",
     )
     suppress_parser.set_defaults(func=lambda args: apply_suppress(args.db))
+
+    postfilter_parser = subparsers.add_parser(
+        "postfilter",
+        help=(
+            "set DeepFilterNet Post Filter Beta (0-0.05) and restart "
+            "PipeWire"
+        ),
+    )
+    postfilter_parser.add_argument(
+        "beta",
+        type=postfilter_arg,
+        metavar="0-0.05",
+        help=(
+            "Post Filter Beta; 0 disables, higher = more residual noise "
+            "suppression"
+        ),
+    )
+    postfilter_parser.set_defaults(
+        func=lambda args: apply_postfilter(args.beta)
+    )
 
     gain_parser = subparsers.add_parser(
         "gain", help="set live post-filter output gain (-24 to +10 dB)"
@@ -2479,7 +2646,10 @@ def build_parser():
 
     reset_parser = subparsers.add_parser(
         "reset",
-        help="reset attenuation to 40 dB and output gain to 0 dB",
+        help=(
+            "reset attenuation to 40 dB, Post Filter Beta to 0, "
+            "and output gain to 0 dB"
+        ),
     )
     reset_parser.set_defaults(func=lambda _args: cmd_reset())
 
