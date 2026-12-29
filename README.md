@@ -1,0 +1,227 @@
+# mic-ctl
+
+CLI-only microphone tuner for PipeWire and DeepFilterNet. It manages a user
+PipeWire filter-chain configuration for DeepFilterNet, adjusts live input and
+output gains, switches the default source, and records test clips with peak/RMS
+analysis. No GUI, no EasyEffects.
+
+## Requirements
+
+- Linux with PipeWire, WirePlumber, and `systemd --user`
+- DeepFilterNet LADSPA plugin (`libdeep_filter_ladspa.so`, label `deep_filter_mono`)
+- Python 3.10+ (stdlib only)
+- PipeWire tools on `PATH`: `pw-dump`, `pw-record`, `pw-play`
+- WirePlumber tool on `PATH`: `wpctl`
+
+When using the Nix flake package, Python, PipeWire, WirePlumber, systemd, and
+the DeepFilterNet plugin are provided automatically.
+
+## Running
+
+From the repository directory:
+
+```sh
+nix run .
+```
+
+Or install into a profile:
+
+```sh
+nix profile install .
+```
+
+Without Nix, install the Python package and point `MIC_CTL_PLUGIN` at the
+DeepFilterNet LADSPA library:
+
+```sh
+pip install .
+export MIC_CTL_PLUGIN=/path/to/libdeep_filter_ladspa.so
+mic-ctl --help
+```
+
+The script can also be run directly:
+
+```sh
+MIC_CTL_PLUGIN=/path/to/libdeep_filter_ladspa.so python3 mic_ctl.py --help
+```
+
+## Configuration
+
+`mic-ctl` owns the user config file:
+
+```
+$XDG_CONFIG_HOME/pipewire/pipewire.conf.d/99-deepfilter.conf
+```
+
+When `XDG_CONFIG_HOME` is unset, this defaults to
+`~/.config/pipewire/pipewire.conf.d/99-deepfilter.conf`.
+
+It writes strict JSON for a PipeWire `libpipewire-module-filter-chain` with
+DeepFilterNet as a mono LADSPA filter, a capture stream targeting the raw
+microphone, and a virtual source node named `deepfilter_source`.
+
+The raw microphone target is not hardcoded. `mic-ctl` detects it dynamically
+from `pw-dump` as the first `Audio/Source` node that is not `deepfilter_source`
+and is not a monitor. Pair with `MIC_CTL_RAW_TARGET` to override detection, for
+example when multiple microphones are present:
+
+```sh
+MIC_CTL_RAW_TARGET=alsa_input.usb-my_mic-00.mono-fallback mic-ctl input 50
+```
+
+Live commands and `mic-ctl init` prefer `MIC_CTL_RAW_TARGET`, then the existing
+config capture target, then dynamic detection. Live commands validate that the
+resolved raw target is a non-monitor `Audio/Source` node (and not
+`deepfilter_source` or `capture.deepfilter_source`) before using it.
+
+`mic-ctl init` creates the config with attenuation `40.0` if missing. If the
+config already exists, it preserves the attenuation limit and rewrites the
+plugin path to the current `MIC_CTL_PLUGIN` value without restarting PipeWire.
+Malformed existing configs are backed up to `<path>.bad-<timestamp>` and
+recreated with defaults. Use `mic-ctl init --quiet` for home-manager or other
+activation scripts.
+
+## Commands
+
+```text
+mic-ctl status
+mic-ctl suppress <0-100>
+mic-ctl gain <-24..+10>
+mic-ctl input <0-100>
+mic-ctl source filtered|raw
+mic-ctl test [seconds] [--raw] [--no-play] [--file PATH] [--lead-in SECONDS]
+mic-ctl init [--quiet]
+mic-ctl reset
+```
+
+### `status`
+
+Print the config path, configured attenuation limit, raw microphone target and
+gain (including muted/unmuted state), filtered output gain, default source, and
+whether `deepfilter_source` is present.
+
+```sh
+mic-ctl status
+```
+
+### `suppress <0-100>`
+
+Set DeepFilterNet `Attenuation Limit (dB)` in the user config, atomically
+rewrite the file, then restart the user PipeWire services:
+
+```sh
+systemctl --user restart pipewire.service pipewire-pulse.service wireplumber.service
+```
+
+Lower values mean less suppression. Before writing, it verifies that the
+resolved raw microphone target exists in the current `pw-dump`, and fails
+clearly if PipeWire is unavailable. **This restarts PipeWire and briefly
+interrupts audio.** It waits up to about 8 seconds for both `deepfilter_source`
+and the raw target to reappear. If the restart fails or either node is missing,
+the previous config is restored atomically (or removed if none existed),
+PipeWire is restarted again on a best-effort basis, and the command exits
+nonzero with a clear error.
+
+```sh
+mic-ctl suppress 40
+```
+
+### `gain <-24..+10>`
+
+Set live output gain on the virtual `deepfilter_source` node in dB via
+`wpctl set-volume`. The gain is applied through the node volume: `wpctl` volume
+`v` maps to amplitude `v^3`, so the conversion is:
+
+```
+dB = 60 * log10(v)
+v  = 10 ** (dB / 60)
+```
+
+For example, `+6 dB` uses volume `~1.259`; `0 dB` uses `1.0`. Setting gain
+also unmutes `deepfilter_source` with `wpctl set-mute <id> 0` and reports the
+resulting mute state. This does not restart PipeWire.
+
+```sh
+mic-ctl gain +6
+mic-ctl gain 0
+```
+
+### `input <0-100>`
+
+Set the raw microphone input volume as a percentage:
+
+```sh
+mic-ctl input 40
+```
+
+`input 40` sets `wpctl` volume `0.40` on the raw target node and unmutes it with
+`wpctl set-mute <id> 0`, reporting the resulting mute state. Values above `65`
+print a clipping warning (clipping risk has been observed around `0.65`).
+
+### `source filtered|raw`
+
+Set the default audio source to either the filtered `deepfilter_source` node or
+the raw microphone target.
+
+```sh
+mic-ctl source filtered
+mic-ctl source raw
+```
+
+### `test [seconds]`
+
+Record a test clip, analyze peak and RMS level in dBFS, and play it back.
+Defaults to 5 seconds, maximum 60 seconds, and a 1-second lead-in.
+
+```sh
+mic-ctl test
+mic-ctl test 10
+mic-ctl test 5 --raw --no-play
+mic-ctl test 8 --lead-in 2 --file "$HOME/recordings/test.wav"
+```
+
+Options:
+
+- `--raw` — record the raw microphone instead of `deepfilter_source`
+- `--no-play` — skip playback with `pw-play`
+- `--file PATH` — record in a private temporary directory, then on success
+  atomically copy the WAV to `PATH` (mode `0600`; parent directories are
+  created; existing symlinks, directories, and other non-regular files are
+  rejected). Without `--file`, the temporary directory is removed.
+- `--lead-in SECONDS` — delay before recording (default `1`, max `60`)
+
+Recording always happens inside a private `0700` temporary directory (with
+`pw-record` stderr logged to a file there, never an undrained pipe), stops with
+SIGINT so the WAV header finalizes, and falls back to SIGTERM/SIGKILL if needed.
+With `--file`, the finished WAV is copied through a temporary file in the
+destination directory (fsync, chmod `0600`, then atomic rename). Playback
+through `pw-play` has a bounded timeout. The command warns when peak is
+`>= -1 dBFS` (clipping risk) or RMS is below `-35 dBFS`; quiet filtered
+recordings suggest `mic-ctl gain +6`, while quiet `--raw` recordings suggest
+raising the raw input with `mic-ctl input <N>`.
+
+### `init [--quiet]`
+
+Create or update the user config without restarting PipeWire. `--quiet`
+suppresses output on success. Requires `MIC_CTL_PLUGIN`.
+
+```sh
+mic-ctl init
+mic-ctl init --quiet
+```
+
+### `reset`
+
+Set attenuation back to `40.0 dB` and output gain to `0 dB` (equivalent to
+`suppress 40` followed by `gain 0`). This restarts PipeWire, briefly
+interrupting audio.
+
+```sh
+mic-ctl reset
+```
+
+## Errors and exit codes
+
+Invalid values, missing PipeWire nodes, missing `MIC_CTL_PLUGIN`, failed service
+restarts, and recording/playback failures print a clear message to stderr and
+exit nonzero. No command requires `sudo` or writes to `/etc`.
